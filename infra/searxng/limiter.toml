@@ -1,0 +1,7 @@
+﻿[botdetection.ip_limit]
+# Number of requests per IP and per second
+link_token = false
+
+[botdetection.ip_lists]
+block_ip = []
+pass_ip = []

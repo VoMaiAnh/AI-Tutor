@@ -1,0 +1,120 @@
+﻿# Docker Compose for AI Tutor - Development Environment
+# Includes: PostgreSQL, Redis, Qdrant, Ollama, SearXNG
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: aitutor-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-aitutor}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aitutor-network
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: aitutor-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aitutor-network
+
+  # Qdrant Vector Database
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: aitutor-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      QDRANT__SERVICE__GRPC_PORT: 6334
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:6333/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aitutor-network
+
+  # Ollama LLM Runtime
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aitutor-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+      - ./ollama:/models:ro
+    networks:
+      - aitutor-network
+
+  # SearXNG Privacy-Friendly Search
+  searxng:
+    image: searxng/searxng:latest
+    container_name: aitutor-searxng
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+      - ./searxng/limiter.toml:/etc/searxng/limiter.toml:ro
+    environment:
+      SEARXNG_BASE_URL: http://localhost:8080/
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    networks:
+      - aitutor-network
+
+  # Langfuse Observability (Optional)
+  langfuse-web:
+    image: langfuse/langfuse:2
+    container_name: aitutor-langfuse
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/langfuse
+      NEXTAUTH_SECRET: mysecret
+      NEXTAUTH_URL: http://localhost:3000
+      SALTING_SECRET: my-salt
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - aitutor-network
+    profiles:
+      - observability
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
+  ollama_data:
+
+networks:
+  aitutor-network:
+    driver: bridge
