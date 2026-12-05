@@ -2,9 +2,13 @@
 
 from typing import Any
 
+import httpx
+from loguru import logger
+from qdrant_client.http.exceptions import ApiException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.config import settings
 from ..models.schemas import Document
 from .embedding import embedding_service
 from .qdrant_client import qdrant_service
@@ -19,20 +23,30 @@ class RetrievalService:
         user_id: int,
         query: str,
         document_ids: list[int] | None = None,
-        limit: int = 5,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Retrieve relevant chunks for a query."""
+        """Retrieve relevant chunks for a query.
+
+        Returns an empty list when the user has no completed documents in scope, or
+        when the embedding model or Qdrant is unavailable, so callers can still
+        answer without excerpts.
+        """
         allowed_document_ids = await self._allowed_document_ids(db, user_id, document_ids)
-        if document_ids and not allowed_document_ids:
+        if not allowed_document_ids:
             return []
 
-        query_embedding = await embedding_service.embed_text(query)
-        results = await qdrant_service.search(
-            user_id=user_id,
-            query_embedding=query_embedding,
-            limit=limit,
-            document_ids=allowed_document_ids or None,
-        )
+        try:
+            query_embedding = await embedding_service.embed_text(query, is_query=True)
+            results = await qdrant_service.search(
+                user_id=user_id,
+                query_embedding=query_embedding,
+                limit=limit or settings.RETRIEVAL_TOP_K,
+                document_ids=allowed_document_ids,
+                score_threshold=settings.RETRIEVAL_SCORE_THRESHOLD,
+            )
+        except (httpx.HTTPError, ApiException, RuntimeError, ValueError) as exc:
+            logger.warning(f"Retrieval failed, answering without excerpts: {exc!r}")
+            return []
 
         titles = await self._document_titles(
             db,

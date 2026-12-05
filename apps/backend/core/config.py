@@ -5,7 +5,7 @@ Core configuration settings for AI Tutor application.
 from pathlib import Path
 from typing import Any, List
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     DEBUG: bool = True
     LOG_LEVEL: str = "INFO"
+    SQL_ECHO: bool = False  # log every SQL statement; independent of DEBUG
     SECRET_KEY: str = "your-secret-key-change-this-in-production"
     
     # API
@@ -37,12 +38,25 @@ class Settings(BaseSettings):
     # LLM Configuration
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen3-1.7b-instruct-q4km"
-    OLLAMA_EMBED_MODEL: str = "nomic-embed-text"
+    OLLAMA_EMBED_MODEL: str = "bge-m3"
     OLLAMA_FAST_MODEL: str = "qwen3-1.7b-instruct-q4km"
     OLLAMA_TIMEOUT: int = 300
     OLLAMA_NUM_CTX: int = 2048
     OLLAMA_NUM_PREDICT: int = 384
     OLLAMA_NUM_THREAD: int = 4
+    # Send "think": false so Qwen3-style models answer directly instead of spending
+    # the num_predict budget on hidden reasoning.
+    OLLAMA_DISABLE_THINKING: bool = True
+
+    # Embeddings: must match OLLAMA_EMBED_MODEL (bge-m3: 1024, nomic-embed-text: 768).
+    # Changing the model requires re-ingesting documents.
+    EMBED_VECTOR_SIZE: int = 1024
+
+    # Chat
+    CHAT_HISTORY_MESSAGES: int = 8  # previous turns sent to the model
+    CHAT_HISTORY_CHAR_BUDGET: int = 2400  # keeps history inside OLLAMA_NUM_CTX
+    RETRIEVAL_TOP_K: int = 5
+    RETRIEVAL_SCORE_THRESHOLD: float = 0.35  # drop weakly related chunks
     
     # Vector Database (Qdrant)
     QDRANT_URL: str = "http://localhost:6333"
@@ -65,7 +79,7 @@ class Settings(BaseSettings):
     JWT_EXPIRE_MINUTES: int = 1440  # 24 hours
     
     # Document Processing
-    MAX_UPLOAD_SIZE_MB: int = 100
+    MAX_UPLOAD_SIZE_MB: int = 25
     INGESTION_CHUNK_SIZE: int = 500
     INGESTION_CHUNK_OVERLAP: int = 50
     INGESTION_BATCH_SIZE: int = 10
@@ -96,6 +110,19 @@ class Settings(BaseSettings):
             if normalized in {"debug", "dev", "development", "true", "1", "yes", "on"}:
                 return True
         return value
+
+    @model_validator(mode="after")
+    def reject_placeholder_secrets(self) -> "Settings":
+        """Refuse to run outside development with the example secret keys."""
+        if self.ENVIRONMENT.strip().lower() in {"development", "dev", "local", "test"}:
+            return self
+        for name in ("JWT_SECRET_KEY", "SECRET_KEY"):
+            if getattr(self, name).startswith("your-"):
+                raise ValueError(
+                    f"{name} still has its placeholder value. Set a random secret in .env, "
+                    "e.g. python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+                )
+        return self
     
     @property
     def allowed_origins_list(self) -> List[str]:

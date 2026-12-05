@@ -8,11 +8,13 @@ import {
   FileText,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Upload,
 } from "lucide-react";
-import { deleteDocument, listDocuments, uploadDocument } from "../../lib/api";
+import { deleteDocument, listDocuments, reprocessDocument, uploadDocument } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
+import { usePollWhileProcessing } from "../../lib/hooks";
 import type { DocumentSource } from "../../lib/types";
 
 export default function DocumentsPage() {
@@ -44,6 +46,31 @@ export default function DocumentsPage() {
     }
   }
 
+  // Background refresh while ingestion runs: no spinner, keep status messages.
+  usePollWhileProcessing(documents, async () => {
+    if (!auth.token) {
+      return;
+    }
+    try {
+      setDocuments(await listDocuments(auth.token));
+    } catch {
+      // A failed poll is retried on the next tick.
+    }
+  });
+
+  async function handleReprocess(id: number) {
+    if (!auth.token) {
+      return;
+    }
+    try {
+      const updated = await reprocessDocument(auth.token, id);
+      setDocuments((current) => current.map((document) => (document.id === id ? updated : document)));
+      setMessage("Processing again...");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not retry processing.");
+    }
+  }
+
   async function handleUpload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -56,7 +83,7 @@ export default function DocumentsPage() {
     try {
       await uploadDocument(auth.token, file);
       await refreshDocuments();
-      setMessage(`${file.name} uploaded. Refresh to check ingestion status.`);
+      setMessage(`${file.name} uploaded. Status updates automatically while it is processed.`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Upload failed.");
     } finally {
@@ -124,10 +151,21 @@ export default function DocumentsPage() {
               <div className="document-meta">
                 <span>{document.created_at ? new Date(document.created_at).toLocaleString() : "Recently added"}</span>
               </div>
-              <button className="button button-danger" onClick={() => handleDelete(document.id)}>
-                <Trash2 size={16} />
-                Delete
-              </button>
+              {document.status === "failed" && document.error_message ? (
+                <p className="document-error">{document.error_message}</p>
+              ) : null}
+              <div className="document-actions">
+                {document.status === "failed" ? (
+                  <button className="button button-soft" onClick={() => handleReprocess(document.id)}>
+                    <RotateCcw size={16} />
+                    Retry
+                  </button>
+                ) : null}
+                <button className="button button-danger" onClick={() => handleDelete(document.id)}>
+                  <Trash2 size={16} />
+                  Delete
+                </button>
+              </div>
             </article>
           ))}
         </div>

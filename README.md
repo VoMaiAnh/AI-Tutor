@@ -16,7 +16,7 @@ and local Ollama models so the MVP can run on a personal laptop.
 - Document-grounded chat with retrieved citations and source excerpts.
 - Real conversation history in the app sidebar.
 - Local Ollama inference using a lightweight Qwen3 1.7B GGUF model.
-- Ollama embedding support through `nomic-embed-text`.
+- Multilingual Ollama embeddings through `bge-m3`.
 - Frontend shells for future flashcard and mindmap generation endpoints.
 
 ## Project Structure
@@ -78,7 +78,7 @@ The active Python package target is `apps`.
 - Tutor model: `qwen3-1.7b-instruct-q4km`
 - Source format: Qwen3 1.7B Instruct GGUF `Q4_K_M`
 - Runtime: Ollama
-- Embedding model: `nomic-embed-text`
+- Embedding model: `bge-m3` (multilingual, 1024 dimensions)
 
 The model is intentionally small for CPU-only local use on a 16 GB RAM laptop.
 Generation is capped through Ollama options to avoid long local timeouts.
@@ -94,6 +94,7 @@ Current implemented endpoints include:
 - `GET /api/v1/documents/`
 - `GET /api/v1/documents/{document_id}`
 - `GET /api/v1/documents/{document_id}/status`
+- `POST /api/v1/documents/{document_id}/reprocess`
 - `DELETE /api/v1/documents/{document_id}`
 - `POST /api/v1/chat/`
 - `POST /api/v1/chat/stream`
@@ -120,7 +121,7 @@ Review `.env` and keep these local defaults unless you need custom ports:
 API_V1_PREFIX=/api/v1
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=qwen3-1.7b-instruct-q4km
-OLLAMA_EMBED_MODEL=nomic-embed-text
+OLLAMA_EMBED_MODEL=bge-m3
 QDRANT_URL=http://localhost:6333
 DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/aitutor
 ```
@@ -150,7 +151,7 @@ docker exec -it -w /models aitutor-ollama ollama create qwen3-1.7b-instruct-q4km
 Pull the embedding model:
 
 ```powershell
-docker exec -it aitutor-ollama ollama pull nomic-embed-text
+docker exec -it aitutor-ollama ollama pull bge-m3
 ```
 
 Quick Ollama check:

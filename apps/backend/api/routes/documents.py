@@ -20,6 +20,31 @@ from ..schemas import DocumentListResponse, DocumentResponse
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 ALLOWED_TYPES = {".pdf", ".docx", ".txt", ".md"}
+UPLOAD_READ_CHUNK = 1024 * 1024
+
+
+async def _store_upload(file: UploadFile, destination: Path, max_bytes: int) -> int:
+    """Copy an upload to disk in chunks, stopping as soon as it exceeds max_bytes.
+
+    Returns the size in bytes. On any error the partial file is removed.
+    """
+    size = 0
+    try:
+        with open(destination, "wb") as out:
+            while chunk := await file.read(UPLOAD_READ_CHUNK):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File too large. Max size: {settings.MAX_UPLOAD_SIZE_MB}MB",
+                    )
+                out.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    return size
 
 
 def _safe_upload_name(filename: str) -> str:
@@ -64,24 +89,12 @@ async def upload_document(
             detail=f"File type not allowed. Allowed: {', '.join(sorted(ALLOWED_TYPES))}",
         )
 
-    file_content = await file.read()
-    file_size = len(file_content)
-    max_size = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    if file_size > max_size:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File too large. Max size: {settings.MAX_UPLOAD_SIZE_MB}MB",
-        )
-    if file_size == 0:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
     upload_dir = settings.upload_dir_path / str(current_user.id)
     upload_dir.mkdir(parents=True, exist_ok=True)
     stored_name = f"{uuid4().hex}_{safe_name}"
     file_path = upload_dir / stored_name
 
-    with open(file_path, "wb") as f:
-        f.write(file_content)
+    file_size = await _store_upload(file, file_path, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024)
 
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
     document = Document(
@@ -175,6 +188,50 @@ async def get_document_status(
 ) -> DocumentResponse:
     """Get document ingestion status."""
     return await get_document(document_id, current_user, db)
+
+
+@router.post("/{document_id}/reprocess", response_model=DocumentResponse)
+async def reprocess_document(
+    document_id: int,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> DocumentResponse:
+    """Queue ingestion again, e.g. after a failure or an embedding model change."""
+    result = await db.execute(
+        select(Document).where(
+            Document.id == document_id,
+            Document.user_id == current_user.id,
+        )
+    )
+    document = result.scalar_one_or_none()
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if document.status in ("pending", "processing"):
+        raise HTTPException(status_code=409, detail="Document is already being processed")
+
+    file_path = Path(document.file_path)
+    if not file_path.exists():
+        raise HTTPException(
+            status_code=410,
+            detail=(
+                "The uploaded file is no longer on disk. "
+                "Delete the document and upload it again."
+            ),
+        )
+
+    document.status = "pending"
+    document.error_message = None
+    await db.commit()
+    await db.refresh(document)
+
+    background_tasks.add_task(
+        ingestion_service.process_document,
+        document.id,
+        current_user.id,
+        file_path,
+    )
+    return DocumentResponse.model_validate(document)
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

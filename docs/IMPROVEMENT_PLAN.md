@@ -15,16 +15,23 @@ _Last updated: 2026-12-05_
 | Phase                                   | Status                                                     |
 | --------------------------------------- | ---------------------------------------------------------- |
 | 0. Make the repository runnable         | ✅ Done (frontend build still to be checked, see 0.5)      |
-| 1. Bug fixes                            | 🟡 1 of 17 done (1.10, fixed by the rebuilt models)         |
+| 1. Bug fixes                            | ✅ Done: 17 of 17 (frontend build and chat streaming UI open) |
 | 2. Easier install and run               | ⬜ Not started                                              |
 | 3. Language-learning features           | ⬜ Not started                                              |
-| 4. Testing                              | 🟡 Smoke tests added                                        |
+| 4. Testing                              | 🟡 40 backend tests; frontend checks not set up             |
 
 ### Changelog
 
+- **2026-12-05, Phase 1:** all 17 bug fixes: language-tutor prompt, chat
+  history via `/api/chat`, thinking disabled and filtered, outage fallbacks,
+  robust streaming, non-blocking ingestion, restart recovery and a reprocess
+  endpoint, encoding and CJK chunking fixes, `bge-m3` embeddings, streamed
+  uploads, Markdown replies, working quiz options, document status polling, and
+  safer config defaults. 33 tests added (40 total). Not yet committed. See
+  [Upgrading to Phase 1](#upgrading-to-phase-1) before running.
 - **2026-12-05, Phase 0:** fixed `.gitignore`; rebuilt the backend ORM models and
   the frontend `lib` modules; added smoke tests; required `sqlalchemy[asyncio]`
-  in `pyproject.toml`. Not yet committed.
+  in `pyproject.toml`. Committed on `feat/full-revision` (`53f0d07`).
 
 ---
 
@@ -144,167 +151,309 @@ Still to do:
       been type-checked or built yet.
 - [ ] End-to-end: start Docker services and the backend, then sign up, upload a
       document, wait for `completed` and ask a question in chat.
-- [ ] Commit Phase 0 on a branch.
+- [x] Commit Phase 0 on a branch (`feat/full-revision`, `53f0d07`).
 
 ---
 
-## Phase 1: Bug fixes
+## Phase 1: Bug fixes ✅ done
+
+All 17 items are implemented. Before running the updated app, read
+[Upgrading to Phase 1](#upgrading-to-phase-1) at the end of this section: the
+embedding model changed and the frontend has new dependencies.
 
 ### Tutor behaviour (highest impact)
 
-#### 1.1 The system prompt refuses general grammar questions
+#### 1.1 The system prompt refuses general grammar questions ✅ done
 
-- **File:** [`apps/backend/agents/tutor_graph.py:13`](../apps/backend/agents/tutor_graph.py#L13)
-- **Problem:** "Answer using only the provided context." When no document is
-  selected, the prompt says "No relevant document context was found", so a
-  question like "explain the subjunctive" gets refused.
-- **Fix:** let the model use its own language knowledge. Treat retrieved documents
-  as optional extra context, and cite them only when they are used. Inject the
-  learner profile (see 3.1) into the system prompt.
+- **File:** [`agents/tutor_graph.py`](../apps/backend/agents/tutor_graph.py)
+- **Problem:** "Answer using only the provided context." When no document was
+  selected, the prompt said "No relevant document context was found", so a
+  question like "explain the subjunctive" got refused.
+- **Fix applied:**
+  - New `SYSTEM_PROMPT` for a language tutor: it uses its own knowledge, gives
+    short examples, formats with Markdown, and gently corrects mistakes when the
+    learner writes in the target language.
+  - Document excerpts are optional. `CONTEXT_INSTRUCTIONS` (cite as [1], [2]…) are
+    added only when excerpts were retrieved, and they go into the user turn, not
+    the system prompt.
+  - `build_system_prompt()` adds a learner profile from `User.preferences` when
+    these keys are set: `target_language`, `native_language`, `cefr_level`,
+    `explanation_language`. Nothing sets them yet; the Settings page for this
+    comes in 3.1.
+- **Behaviour change:** retrieval now runs **only when documents are selected**
+  in chat. Before, an empty selection searched all of the user's documents on
+  every message. That added an embedding call to each turn and mixed unrelated
+  excerpts into general grammar questions. The chat page wording says so ("The
+  tutor answers from its own knowledge").
 
-#### 1.2 The chat has no memory
+#### 1.2 The chat has no memory ✅ done
 
-- **Files:** [`tutor_graph.py:29`](../apps/backend/agents/tutor_graph.py#L29),
-  [`services/llm.py`](../apps/backend/services/llm.py)
-- **Problem:** `build_prompt` sends only the current message, so follow-ups such
-  as "another example" or "make it harder" lose the thread.
-- **Fix:** switch from Ollama `/api/generate` to `/api/chat`. Send the last N
-  messages of the conversation (N≈6–10, trimmed to fit `OLLAMA_NUM_CTX`) as
-  `messages=[{"role": ..., "content": ...}]`.
+- **Files:** [`services/llm.py`](../apps/backend/services/llm.py),
+  [`agents/tutor_graph.py`](../apps/backend/agents/tutor_graph.py),
+  [`api/routes/chat.py`](../apps/backend/api/routes/chat.py)
+- **Problem:** only the current message was sent, so follow-ups such as "another
+  example" lost the thread.
+- **Fix applied:**
+  - `LLMService` now calls Ollama `/api/chat` with a `messages` list
+    (`chat()` and `stream_chat()` replace `generate()` and `stream_generate()`).
+  - `history_from_messages()` takes the conversation's previous turns, keeps the
+    last `CHAT_HISTORY_MESSAGES` (default 8), drops the oldest until they fit in
+    `CHAT_HISTORY_CHAR_BUDGET` (default 2400 characters, sized for
+    `OLLAMA_NUM_CTX=2048`), and never starts on an assistant turn.
+  - `build_messages()` assembles system prompt → history → current turn.
+  - Each request saves the conversation's `document_ids`, so reopening a thread
+    restores the last selection.
 
-#### 1.3 Qwen3 thinking output leaks into answers or empties them
+#### 1.3 Qwen3 thinking output leaks into answers or empties them ✅ done
 
-- **Files:** [`api/routes/chat.py:258`](../apps/backend/api/routes/chat.py#L258),
-  [`services/llm.py:74`](../apps/backend/services/llm.py#L74),
-  [`infra/ollama/Modelfile`](../infra/ollama/Modelfile)
-- **Problem:** Qwen3 writes a `<think>…</think>` block before its answer. The
-  streaming path never strips it, so users see it. In the non-streaming path the
-  block can use the whole `num_predict=384` budget, so the cleaned answer comes
+- **Files:** [`services/llm.py`](../apps/backend/services/llm.py),
+  [`core/config.py`](../apps/backend/core/config.py)
+- **Problem:** Qwen3's `<think>…</think>` block reached users in the streaming
+  path, and could use the whole `num_predict` budget so non-streaming answers came
   back empty.
-- **Fix:** use the official `qwen3:1.7b` model (see 2.3) and send
-  `"think": false` in the request. Fallback: add `/no_think` to the prompt. Keep
-  `clean_model_response` as a safety net and apply the same filtering to streamed
-  tokens.
+- **Fix applied:**
+  - Requests send `"think": false` (setting `OLLAMA_DISABLE_THINKING`, default
+    `true`).
+  - Models created without thinking support (such as the current custom
+    Modelfile) answer `400` to that option. The client then retries once without
+    it and stops sending it for the rest of the process.
+  - `ThinkTagFilter` strips `<think>` blocks from streamed text, even when a tag
+    is split across chunks, and drops the blank lines models emit after
+    `</think>`. If a think block never closes, its text is dropped.
+  - `clean_model_response()` also removes an unclosed block.
+  - Switching to the official `qwen3:1.7b` model is still planned in 2.3; with it,
+    `think: false` is honoured directly.
 
-#### 1.4 Ollama or Qdrant outages return HTTP 500
+#### 1.4 Ollama or Qdrant outages return HTTP 500 ✅ done
 
-- **Files:** [`services/retrieval.py:29`](../apps/backend/services/retrieval.py#L29),
-  [`tutor_graph.py:67`](../apps/backend/agents/tutor_graph.py#L67),
-  [`chat.py:175`](../apps/backend/api/routes/chat.py#L175)
-- **Problem:** the fallback only covers generation. Embedding and vector search
-  run first and aren't protected. They also run even when the user has no
-  completed documents.
-- **Fix:** skip retrieval when there are no completed documents. Wrap retrieval in
-  `try/except (httpx.HTTPError, qdrant exceptions)`, log the error and continue
-  without context.
+- **Files:** [`services/retrieval.py`](../apps/backend/services/retrieval.py),
+  [`agents/tutor_graph.py`](../apps/backend/agents/tutor_graph.py)
+- **Problem:** the fallback only covered generation; embedding and vector search
+  ran first, unprotected.
+- **Fix applied:**
+  - `retrieve()` returns `[]` when there are no completed documents in scope,
+    without calling the embedding model.
+  - Embedding and search errors (`httpx.HTTPError`, Qdrant `ApiException`,
+    dimension mismatches) are logged, and the tutor answers without excerpts.
+  - Generation failures return a fallback that says what to check (Ollama
+    running, `OLLAMA_MODEL` installed) plus up to 3 excerpts. The error is stored
+    in the assistant message's `metadata.error`.
+  - Weak matches are dropped with `RETRIEVAL_SCORE_THRESHOLD` (default 0.35).
+    `RETRIEVAL_TOP_K` (default 5) sets how many excerpts are used.
 
-#### 1.5 Streaming failures save partial or wrong messages
+#### 1.5 Streaming failures save partial or wrong messages ✅ done
 
-- **File:** [`chat.py:255`](../apps/backend/api/routes/chat.py#L255)
-- **Problem:** if Ollama fails mid-stream, the partial tokens and the fallback
-  text are joined together. Errors other than `httpx.HTTPError` (for example a
-  JSON decode error) skip saving the assistant message, which leaves
-  `message_count` wrong.
-- **Fix:** catch `Exception`, keep the partial answer plus an error note, and
-  always save the message in a `finally` block. Send an
-  `event: error` SSE frame so the UI can show it.
+- **File:** [`api/routes/chat.py`](../apps/backend/api/routes/chat.py)
+- **Problem:** partial tokens and the fallback were glued together, and errors
+  other than `httpx.HTTPError` skipped saving the reply.
+- **Fix applied:**
+  - Any exception during streaming is caught. Text already sent is kept, and a
+    note is added ("The answer was cut off…"); if nothing was sent, the fallback
+    answer is used instead.
+  - An `event: error` SSE frame reports the error.
+  - The reply is always saved in a `finally` block, shielded with
+    `anyio.CancelScope(shield=True)`, so it is stored even if the browser
+    disconnects mid-stream.
+  - The stream ends with
+    `data: {"done": true, "conversation_id", "message_id", "citations"}`, then
+    `data: [DONE]`.
+  - The frontend still uses the non-streaming `POST /chat/`. Switching the chat
+    page to `/chat/stream` is a follow-up (see "Still open" below).
 
 ### Ingestion and retrieval
 
-#### 1.6 PDF parsing blocks the server
+#### 1.6 PDF parsing blocks the server ✅ done
 
-- **File:** [`services/ingestion.py:51`](../apps/backend/services/ingestion.py#L51)
-- **Problem:** `parser.parse` (PyMuPDF) is synchronous and runs on the event loop,
-  so the whole API freezes while a large PDF is parsed.
-- **Fix:** `parsed_doc = await asyncio.to_thread(parser.parse, file_path)`.
+- **File:** [`services/ingestion.py`](../apps/backend/services/ingestion.py)
+- **Fix applied:** `parser.parse` and `chunker.chunk_document` run in
+  `asyncio.to_thread`, so the API stays responsive while a large PDF is
+  processed.
 
-#### 1.7 Documents stay "processing" after a restart
+#### 1.7 Documents stay "processing" after a restart ✅ done
 
-- **Files:** [`main.py`](../apps/backend/main.py),
-  [`api/routes/documents.py:103`](../apps/backend/api/routes/documents.py#L103)
-- **Problem:** `BackgroundTasks` is lost when the server restarts, and nothing
-  resets the status.
-- **Fix:** on startup, mark `pending`/`processing` documents as `failed` with
-  "Interrupted, please retry", or re-queue them. Add a
-  `POST /documents/{id}/reprocess` endpoint.
+- **Files:** [`services/ingestion.py`](../apps/backend/services/ingestion.py),
+  [`main.py`](../apps/backend/main.py),
+  [`api/routes/documents.py`](../apps/backend/api/routes/documents.py)
+- **Fix applied:**
+  - On startup, `ingestion_service.recover_interrupted()` marks `pending` and
+    `processing` documents as `failed` with "Processing was interrupted by a
+    server restart. Use Retry to process it again."
+  - New endpoint `POST /api/v1/documents/{id}/reprocess` re-queues a document.
+    It returns `409` if the document is already being processed, `410` if the
+    file is gone from disk, and `404` if it isn't found.
+  - The Documents page shows the error message on failed documents, with a
+    **Retry** button.
 
-#### 1.8 Text files fail on non-UTF-8 encodings
+#### 1.8 Text files fail on non-UTF-8 encodings ✅ done
 
-- **File:** [`services/parser.py:93`](../apps/backend/services/parser.py#L93)
-- **Problem:** strict UTF-8. Notes saved on Windows are often cp1252 / Latin-1,
-  which is common for Spanish, French and German material.
-- **Fix:** try `utf-8-sig`, then `cp1252`, then decode with `errors="replace"`.
+- **File:** [`services/parser.py`](../apps/backend/services/parser.py)
+- **Fix applied:** `decode_text()` handles UTF-16 (by BOM), then `utf-8-sig`, then
+  `cp1252`, then UTF-8 with replacement characters. The detected encoding is
+  stored in the parsed metadata.
 
-#### 1.9 The chunker ignores non-Latin sentence punctuation
+#### 1.9 The chunker ignores non-Latin sentence punctuation ✅ done
 
-- **File:** [`services/chunker.py:47`](../apps/backend/services/chunker.py#L47)
-- **Problem:** boundaries are only `. ! ?` and blank lines, so Chinese and
-  Japanese text is cut at arbitrary points.
-- **Fix:** add `。`, `！`, `？`, `؟`, `।` and a single `\n` fallback.
+- **File:** [`services/chunker.py`](../apps/backend/services/chunker.py)
+- **Fix applied:**
+  - `_find_break()` picks the **latest** sentence end in the second half of the
+    window. Before, it picked the first punctuation type in a fixed list. Sentence
+    ends now include `…`, `。`, `！`, `？`, `؟` and `।`.
+  - If there is no sentence end, it falls back to a paragraph break, then a line
+    break, then a space, so words aren't cut in half.
 
 #### 1.10 Loading a conversation may raise `MissingGreenlet` ✅ done
 
-- **File:** [`chat.py:103`](../apps/backend/api/routes/chat.py#L103)
-- **Problem:** `conversation.messages` is loaded lazily inside an async session.
-  This fails unless the relationship is configured with `lazy="selectin"`.
+- **File:** [`models/schemas.py`](../apps/backend/models/schemas.py)
 - **Fix applied:** the rebuilt `Conversation.messages` relationship uses
-  `lazy="selectin"` (see 0.2).
+  `lazy="selectin"` (see 0.2). `tests/test_chat_api.py` now exercises this on an
+  async database.
 
-#### 1.11 The embedding model is a poor fit for multilingual material
+#### 1.11 The embedding model is a poor fit for multilingual material ✅ done
 
 - **Files:** [`services/embedding.py`](../apps/backend/services/embedding.py),
-  [`services/qdrant_client.py:45`](../apps/backend/services/qdrant_client.py#L45)
-- **Problem:** `nomic-embed-text` is mostly English. It also expects
-  `search_query:` / `search_document:` prefixes, which aren't sent. The vector
-  size is hard-coded to 768.
-- **Fix:** switch to `bge-m3` (multilingual, 1024 dimensions) and add an
-  `EMBED_VECTOR_SIZE` setting. On startup, check that the collection's vector size
-  matches the setting and fail with a clear message if it doesn't. Changing models
-  means re-ingesting documents.
+  [`services/qdrant_client.py`](../apps/backend/services/qdrant_client.py),
+  [`core/config.py`](../apps/backend/core/config.py)
+- **Fix applied:**
+  - The default `OLLAMA_EMBED_MODEL` is now `bge-m3` (multilingual), with the new
+    `EMBED_VECTOR_SIZE` setting (default 1024).
+  - The Qdrant collection is created with `EMBED_VECTOR_SIZE`. If an existing
+    collection has a different size, a clear error explains how to fix it.
+  - Each embedding response is checked against `EMBED_VECTOR_SIZE`.
+  - When the model is `nomic-embed-text`, the `search_query:` /
+    `search_document:` prefixes are added automatically.
+  - `embed_batch` reuses one HTTP client per batch run.
 
-#### 1.12 Uploads are read fully into memory before the size check
+#### 1.12 Uploads are read fully into memory before the size check ✅ done
 
-- **File:** [`documents.py:67`](../apps/backend/api/routes/documents.py#L67)
-- **Fix:** stream to disk in chunks and stop once `MAX_UPLOAD_SIZE_MB` is
-  exceeded. Lower the default to around 25 MB.
+- **File:** [`api/routes/documents.py`](../apps/backend/api/routes/documents.py)
+- **Fix applied:**
+  - `_store_upload()` streams the upload to disk in 1 MB chunks. It stops with
+    `413` once `MAX_UPLOAD_SIZE_MB` is exceeded, returns `400` for empty files, and
+    deletes partial files on any error.
+  - The default limit is lowered from 100 to 25 MB.
 
 ### Frontend
 
-#### 1.13 Answers render as plain text
+#### 1.13 Answers render as plain text ✅ done
 
-- **File:** [`app/app/chat/page.tsx:275`](../apps/frontend/app/app/chat/page.tsx#L275)
-- **Fix:** render with `react-markdown` + `remark-gfm` so tables (conjugations,
-  declensions) and lists display properly.
+- **Files:** [`components/Markdown.tsx`](../apps/frontend/app/components/Markdown.tsx),
+  [`chat/page.tsx`](../apps/frontend/app/app/chat/page.tsx),
+  [`globals.css`](../apps/frontend/app/globals.css),
+  [`package.json`](../apps/frontend/package.json)
+- **Fix applied:**
+  - Assistant messages render through `react-markdown` + `remark-gfm` (new
+    dependencies). User messages stay plain text.
+  - New `.markdown` styles cover tables (scroll horizontally on narrow screens),
+    lists, code, quotes and headings. Links open in a new tab.
 
-#### 1.14 Several controls have no logic behind them
+#### 1.14 Several controls have no logic behind them ✅ done
 
-- Quiz option buttons do nothing ([`quizzes/page.tsx:107`](../apps/frontend/app/app/quizzes/page.tsx#L107)).
-- The "Tutor" mode dropdown does nothing ([`chat/page.tsx:342`](../apps/frontend/app/app/chat/page.tsx#L342)).
-- "Add web URL" only shows a status message.
-- **Fix:** connect them as part of Phase 3, or hide them until they work.
+- **Files:** [`chat/page.tsx`](../apps/frontend/app/app/chat/page.tsx),
+  [`quizzes/page.tsx`](../apps/frontend/app/app/quizzes/page.tsx)
+- **Fix applied:**
+  - The "Tutor" mode dropdown and the "Add web URL" menu item are removed until
+    they work (planned in 3.4 and as URL ingestion). The composer grid now has
+    three columns.
+  - Quiz options are selectable. When a question has `correct_index`, the right
+    answer turns green, a wrong pick turns red, the question locks, and the
+    explanation appears.
+- Chat page wording now fits the language tutor (welcome message, heading,
+  placeholder, "Thinking…" vs "Reading selected sources…").
 
-#### 1.15 The quiz mode name doesn't match the backend
+#### 1.15 The quiz mode name doesn't match the backend ✅ done
 
-- **Files:** [`quizzes/page.tsx:13`](../apps/frontend/app/app/quizzes/page.tsx#L13),
-  [`api/schemas.py:233`](../apps/backend/api/schemas.py#L233)
-- **Problem:** the frontend sends `"qa"` and the backend expects `"open_ended"`.
-- **Fix:** replace both with the exercise types from 3.3.
+- **Files:** [`api/schemas.py`](../apps/backend/api/schemas.py),
+  [`lib/types.ts`](../apps/frontend/app/lib/types.ts),
+  [`lib/api.ts`](../apps/frontend/app/lib/api.ts),
+  [`quizzes/page.tsx`](../apps/frontend/app/app/quizzes/page.tsx)
+- **Fix applied:**
+  - `QuizRequest` has an optional `question_type` (`open_ended` /
+    `multiple_choice`).
+  - The frontend's `QuizMode` uses the same values and `generateQuiz` sends them.
+  - Quiz generation itself is still a stub; it is replaced by the exercise
+    generator in 3.3.
 
-#### 1.16 The Documents page doesn't refresh itself
+#### 1.16 The Documents page doesn't refresh itself ✅ done
 
-- **File:** [`documents/page.tsx`](../apps/frontend/app/app/documents/page.tsx)
-- **Fix:** poll `GET /documents/{id}/status` every 3–5 s while any document is
-  `pending` or `processing`.
+- **Files:** [`lib/hooks.ts`](../apps/frontend/app/lib/hooks.ts),
+  [`documents/page.tsx`](../apps/frontend/app/app/documents/page.tsx),
+  [`chat/page.tsx`](../apps/frontend/app/app/chat/page.tsx)
+- **Fix applied:**
+  - `usePollWhileProcessing()` refreshes the document list every 4 s while any
+    document is `pending` or `processing`, and stops when none are.
+  - Used on the Documents page (silent refresh, no spinner) and in the chat
+    source picker.
 
 ### Configuration
 
-#### 1.17 Insecure defaults and noisy logs
+#### 1.17 Insecure defaults and noisy logs ✅ done
 
-- **File:** [`core/config.py`](../apps/backend/core/config.py)
-- `DEBUG=True` by default turns on SQLAlchemy `echo`, which logs every query.
-  Separate `SQL_ECHO` from `DEBUG` and default it to `False`.
-- Refuse to start if `ENVIRONMENT != "development"` and `JWT_SECRET_KEY` still has
-  its placeholder value.
+- **Files:** [`core/config.py`](../apps/backend/core/config.py),
+  [`core/database.py`](../apps/backend/core/database.py)
+- **Fix applied:**
+  - New `SQL_ECHO` setting (default `false`) controls SQLAlchemy query logging,
+    separate from `DEBUG`.
+  - When `ENVIRONMENT` is anything other than `development` / `dev` / `local` /
+    `test`, startup fails if `JWT_SECRET_KEY` or `SECRET_KEY` still has its
+    `your-…` placeholder. The error shows how to generate a secret.
+
+### New settings
+
+All are optional and documented in [`.env.example`](../.env.example).
+
+| Setting                     | Default   | Purpose                                              |
+| --------------------------- | --------- | ---------------------------------------------------- |
+| `SQL_ECHO`                  | `false`   | Log every SQL statement (1.17)                       |
+| `OLLAMA_EMBED_MODEL`        | `bge-m3`  | Changed from `nomic-embed-text` (1.11)               |
+| `OLLAMA_DISABLE_THINKING`   | `true`    | Send `"think": false` to the model (1.3)             |
+| `EMBED_VECTOR_SIZE`         | `1024`    | Must match the embedding model (1.11)                |
+| `CHAT_HISTORY_MESSAGES`     | `8`       | Previous turns sent to the model (1.2)               |
+| `CHAT_HISTORY_CHAR_BUDGET`  | `2400`    | Character cap for that history (1.2)                 |
+| `RETRIEVAL_TOP_K`           | `5`       | Excerpts per question (1.4)                          |
+| `RETRIEVAL_SCORE_THRESHOLD` | `0.35`    | Drop weakly related excerpts (1.4)                   |
+| `MAX_UPLOAD_SIZE_MB`        | `25`      | Lowered from 100 (1.12)                              |
+
+### Tests added
+
+40 tests in total (7 before Phase 1), all passing. Run with `python -m pytest`;
+no Docker services are needed.
+
+| File                                                            | Covers                                                                                                   |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| [`tests/conftest.py`](../tests/conftest.py)                     | Shared `client` fixture: the app on in-memory SQLite (`aiosqlite`) with auth bypassed                    |
+| [`tests/test_llm.py`](../tests/test_llm.py)                     | Think-tag filtering, the `think` retry for `chat` and `stream_chat`, error propagation                   |
+| [`tests/test_tutor_prompt.py`](../tests/test_tutor_prompt.py)   | System prompt, learner profile, excerpt formatting, history budgets, skipped retrieval, Ollama-down fallback |
+| [`tests/test_chat_api.py`](../tests/test_chat_api.py)           | History sent on the second turn, message persistence and order, fallback, streaming cut-off and error event |
+| [`tests/test_documents_api.py`](../tests/test_documents_api.py) | Startup recovery, the reprocess endpoint (200 / 404 / 409 / 410)                                         |
+| [`tests/test_ingestion_utils.py`](../tests/test_ingestion_utils.py) | CJK chunking, encodings, upload size limits, retrieval resilience, secret validation, `SQL_ECHO`     |
+
+`aiosqlite` is added to the `dev` extras in `pyproject.toml`.
+
+### Upgrading to Phase 1
+
+1. **Pull the new embedding model:**
+   `docker exec -it aitutor-ollama ollama pull bge-m3`
+2. **Reset vectors if you ingested documents before:** the old collection holds
+   768-dim vectors. Either set `QDRANT_COLLECTION_NAME=documents_bge_m3` in
+   `.env`, or delete the `documents` collection
+   (`curl -X DELETE http://localhost:6333/collections/documents`). Then press
+   **Retry** on each document, or call `/reprocess`. To keep `nomic-embed-text`
+   instead, set `OLLAMA_EMBED_MODEL=nomic-embed-text` and `EMBED_VECTOR_SIZE=768`.
+3. **Install the new frontend dependencies:** `npm install` in `apps/frontend`.
+   This also updates `package-lock.json`, which wasn't regenerated because Node
+   wasn't available.
+4. **Reinstall the backend dev extras** for the tests: `pip install -e ".[dev]"`.
+
+### Still open after Phase 1
+
+- [ ] Frontend type-check and build (`npm run build`). Not yet run, because Node
+      isn't available on the machine Phase 0 and 1 were developed on.
+- [ ] Switch the chat page to `/chat/stream` so replies appear as they are
+      generated. The backend side is ready (1.5).
+- [ ] Manual end-to-end check with Ollama running: general grammar question
+      without documents, a follow-up that relies on history, a question with a
+      selected document, and a reply that uses a Markdown table.
+- [ ] Commit Phase 1.
 
 ---
 
@@ -470,10 +619,12 @@ Connect the existing mode dropdown:
 
 - [x] Smoke tests: the app imports, `/health` returns 200, routes are
       registered, the ORM schema builds (see 0.3).
-- [ ] Unit tests: chunker (including CJK punctuation), parser encodings, answer
-      normalisation and accent handling, FSRS scheduling.
-- [ ] API tests with a mocked Ollama: chat fallback when Ollama or Qdrant is down,
-      exercise JSON validation and retry.
+- [x] Unit tests: chunker (including CJK punctuation), parser encodings (Phase 1).
+- [ ] Unit tests: answer normalisation and accent handling, FSRS scheduling
+      (with Phase 3).
+- [x] API tests with a mocked Ollama: chat history, fallback when Ollama or
+      Qdrant is down, streaming errors, document reprocessing (Phase 1).
+- [ ] API tests: exercise JSON validation and retry (with 3.3).
 - [ ] Frontend: `npm run build` and `next lint` in CI.
 
 ---
@@ -482,10 +633,12 @@ Connect the existing mode dropdown:
 
 1. ~~**Phase 0:** restore the models and `lib` files.~~ ✅ Done. Finish the
    frontend build check and commit (see 0.5).
-2. **Phase 1, items 1.1–1.4:** prompt, memory, thinking leak, outage handling.
-   **← next**
+2. ~~**Phase 1, items 1.1–1.4:** prompt, memory, thinking leak, outage handling.~~
+   ✅ Done, along with the rest of Phase 1. Open: frontend build, streaming chat
+   UI, manual check (see "Still open after Phase 1").
 3. **Phase 2.1–2.3:** trim dependencies, simplify Docker, switch the model.
+   **← next**
 4. **Phase 2.4:** Alembic, before any new tables.
 5. **Phase 3.1 + 3.3:** learner profile and exercise generator.
 6. **Phase 3.2:** vocabulary deck with spaced repetition.
-7. The remaining Phase 1 items, plus 3.4–3.5, alongside the above.
+7. Phase 3.4–3.5 alongside the above.

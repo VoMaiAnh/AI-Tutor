@@ -8,6 +8,22 @@ from docx import Document as DocxDocument
 from loguru import logger
 
 
+def decode_text(raw: bytes) -> tuple[str, str]:
+    """Decode text files saved as UTF-8 (with or without BOM), UTF-16, or Windows-1252.
+
+    Notes written on Windows are often cp1252, which strict UTF-8 decoding rejects.
+    Undecodable bytes are replaced rather than failing the whole document.
+    """
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16"), "utf-16"
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8 (lossy)"
+
+
 class DocumentParser:
     """Parser for extracting text and metadata from documents."""
 
@@ -90,8 +106,7 @@ class DocumentParser:
         """Parse plain text or markdown file."""
         logger.info(f"Parsing text: {file_path}")
 
-        with open(file_path, "r", encoding="utf-8") as f:
-            text = f.read()
+        text, encoding = decode_text(file_path.read_bytes())
 
         return {
             "text": text,
@@ -99,6 +114,7 @@ class DocumentParser:
                 "format": file_path.suffix[1:],
                 "file_name": file_path.name,
                 "char_count": len(text),
+                "encoding": encoding,
             },
             "pages": [{
                 "page_number": 1,

@@ -144,6 +144,14 @@ export function deleteDocument(token: string, documentId: number) {
   return request<void>(`/documents/${documentId}`, { method: "DELETE", token });
 }
 
+export async function reprocessDocument(token: string, documentId: number): Promise<DocumentSource> {
+  const document = await request<DocumentSource>(`/documents/${documentId}/reprocess`, {
+    method: "POST",
+    token,
+  });
+  return normalizeDocument(document);
+}
+
 // ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------
@@ -190,18 +198,16 @@ export async function sendChatMessage(
 // Quiz
 // ---------------------------------------------------------------------------
 
-// `mode` is accepted for the quiz page but the backend QuizRequest has no type field yet
-// (see docs/IMPROVEMENT_PLAN.md, item 1.15).
 export async function generateQuiz(
   token: string,
   documentIds: number[],
-  _mode: QuizMode,
+  mode: QuizMode,
   topic = "Selected documents",
 ): Promise<QuizQuestion[]> {
   const data = await request<QuizApiResponse>("/quiz/generate", {
     method: "POST",
     token,
-    body: { topic, document_ids: documentIds, question_count: 5 },
+    body: { topic, document_ids: documentIds, question_count: 5, question_type: mode },
   });
   return data?.questions || [];
 }

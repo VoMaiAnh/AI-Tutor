@@ -4,14 +4,16 @@ import { useEffect, useState } from "react";
 import { BookOpenCheck, Loader2, RefreshCw, Sparkles } from "lucide-react";
 import { generateQuiz, listDocuments } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import type { DocumentSource, QuizQuestion } from "../../lib/types";
+import type { DocumentSource, QuizMode, QuizQuestion } from "../../lib/types";
 
 export default function QuizzesPage() {
   const auth = useAuth();
   const [documents, setDocuments] = useState<DocumentSource[]>([]);
   const [selectedDocumentIds, setSelectedDocumentIds] = useState<number[]>([]);
-  const [mode, setMode] = useState<"qa" | "multiple_choice">("multiple_choice");
+  const [mode, setMode] = useState<QuizMode>("multiple_choice");
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
+  // Selected option index per question index.
+  const [answers, setAnswers] = useState<Record<number, number>>({});
   const [isGenerating, setIsGenerating] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -34,6 +36,7 @@ export default function QuizzesPage() {
     try {
       const nextQuestions = await generateQuiz(auth.token, selectedDocumentIds, mode);
       setQuestions(nextQuestions);
+      setAnswers({});
       if (nextQuestions.length === 0) {
         setMessage("Quiz generation endpoint returned no questions yet.");
       }
@@ -72,7 +75,7 @@ export default function QuizzesPage() {
             <button className={mode === "multiple_choice" ? "active" : ""} onClick={() => setMode("multiple_choice")}>
               Multiple choice
             </button>
-            <button className={mode === "qa" ? "active" : ""} onClick={() => setMode("qa")}>
+            <button className={mode === "open_ended" ? "active" : ""} onClick={() => setMode("open_ended")}>
               Q&A
             </button>
           </div>
@@ -97,22 +100,50 @@ export default function QuizzesPage() {
         <div className="tool-results">
           {message ? <p className="workspace-status">{message}</p> : null}
           {questions.length > 0 ? (
-            questions.map((question, index) => (
-              <article className="question-card" key={question.id || index}>
-                <span>Question {index + 1}</span>
-                <h2>{question.question}</h2>
-                {question.options?.length ? (
-                  <div className="option-list">
-                    {question.options.map((option) => (
-                      <button key={option}>{option}</button>
-                    ))}
-                  </div>
-                ) : (
-                  <textarea placeholder="Write your answer..." />
-                )}
-                {question.explanation ? <p>{question.explanation}</p> : null}
-              </article>
-            ))
+            questions.map((question, index) => {
+              const selected = answers[index];
+              const answered = selected !== undefined;
+              const hasKey = typeof question.correct_index === "number";
+              return (
+                <article className="question-card" key={question.id || index}>
+                  <span>Question {index + 1}</span>
+                  <h2>{question.question}</h2>
+                  {question.options?.length ? (
+                    <div className="option-list">
+                      {question.options.map((option, optionIndex) => {
+                        const isSelected = selected === optionIndex;
+                        const isCorrect = hasKey && optionIndex === question.correct_index;
+                        const state = !answered
+                          ? ""
+                          : isCorrect
+                            ? "correct"
+                            : isSelected
+                              ? hasKey
+                                ? "incorrect"
+                                : "selected"
+                              : "";
+                        return (
+                          <button
+                            key={`${optionIndex}-${option}`}
+                            className={state}
+                            disabled={answered && hasKey}
+                            aria-pressed={isSelected}
+                            onClick={() => setAnswers((current) => ({ ...current, [index]: optionIndex }))}
+                          >
+                            {option}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <textarea placeholder="Write your answer..." />
+                  )}
+                  {question.explanation && (answered || !question.options?.length) ? (
+                    <p>{question.explanation}</p>
+                  ) : null}
+                </article>
+              );
+            })
           ) : (
             <div className="empty-state">
               <BookOpenCheck size={28} />

@@ -1,9 +1,10 @@
 """Document ingestion service for processing uploaded documents."""
 
+import asyncio
 from pathlib import Path
 
 from loguru import logger
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from ..core.database import async_session_maker
 from ..models.schemas import Document, DocumentChunk
@@ -13,8 +14,30 @@ from .parser import parser
 from .qdrant_client import qdrant_service
 
 
+INTERRUPTED_MESSAGE = (
+    "Processing was interrupted by a server restart. Use Retry to process it again."
+)
+
+
 class DocumentIngestionService:
     """Service for ingesting and processing documents."""
+
+    async def recover_interrupted(self) -> int:
+        """Mark documents left pending/processing by a previous run as failed.
+
+        Background tasks do not survive a restart, so without this those documents
+        would show "processing" forever. Returns the number of documents updated.
+        """
+        async with async_session_maker() as db:
+            result = await db.execute(
+                update(Document)
+                .where(Document.status.in_(("pending", "processing")))
+                .values(status="failed", error_message=INTERRUPTED_MESSAGE)
+            )
+            await db.commit()
+        if result.rowcount:
+            logger.warning(f"Marked {result.rowcount} interrupted document(s) as failed")
+        return result.rowcount or 0
 
     async def process_document(self, document_id: int, user_id: int, file_path: Path) -> bool:
         """
@@ -48,8 +71,10 @@ class DocumentIngestionService:
                 document.error_message = None
                 await db.commit()
 
-            parsed_doc = parser.parse(file_path)
-            chunks = chunker.chunk_document(parsed_doc)
+            # Parsing and chunking are CPU-bound (PyMuPDF); keep them off the event loop
+            # so the API stays responsive while a large PDF is processed.
+            parsed_doc = await asyncio.to_thread(parser.parse, Path(file_path))
+            chunks = await asyncio.to_thread(chunker.chunk_document, parsed_doc)
             if not chunks:
                 raise ValueError("Document did not contain extractable text")
             for chunk_index, chunk in enumerate(chunks):

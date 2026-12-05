@@ -38,14 +38,25 @@ class QdrantService:
         collections = await self.client.get_collections()
         collection_names = [c.name for c in collections.collections]
 
+        vector_size = settings.EMBED_VECTOR_SIZE
         if self.collection_name not in collection_names:
             logger.info(f"Creating Qdrant collection: {self.collection_name}")
             await self.client.create_collection(
                 collection_name=self.collection_name,
-                vectors_config=VectorParams(size=768, distance=Distance.COSINE),
+                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
             )
-            logger.info(f"Collection {self.collection_name} created")
+            logger.info(f"Collection {self.collection_name} created ({vector_size} dims)")
         else:
+            info = await self.client.get_collection(self.collection_name)
+            vectors = info.config.params.vectors
+            existing_size = vectors.size if isinstance(vectors, VectorParams) else None
+            if existing_size is not None and existing_size != vector_size:
+                raise RuntimeError(
+                    f"Qdrant collection '{self.collection_name}' stores {existing_size}-dim "
+                    f"vectors but EMBED_VECTOR_SIZE is {vector_size}. This happens after "
+                    "changing OLLAMA_EMBED_MODEL. Either set QDRANT_COLLECTION_NAME to a new "
+                    "name, or delete the collection, then reprocess your documents."
+                )
             logger.info(f"Collection {self.collection_name} already exists")
 
         self._initialized = True

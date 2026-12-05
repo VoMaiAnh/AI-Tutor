@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .api.routes import auth, chat, documents, quiz
 from .core import close_db, init_db, settings
+from .services.ingestion import ingestion_service
 
 
 @asynccontextmanager
@@ -17,6 +18,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     """Application lifespan manager."""
     # Startup
     await init_db()
+    await ingestion_service.recover_interrupted()
     yield
     # Shutdown
     await close_db()

@@ -2,17 +2,24 @@
 
 import json
 
-import httpx
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from loguru import logger
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...agents.tutor_graph import SYSTEM_PROMPT, build_prompt, fallback_answer, tutor_graph
+from ...agents.tutor_graph import (
+    TutorState,
+    build_messages,
+    fallback_answer,
+    history_from_messages,
+    retrieve_node,
+    tutor_graph,
+)
 from ...core.database import async_session_maker, get_db
 from ...models.schemas import Conversation, Message, User
 from ...services.llm import llm_service
-from ...services.retrieval import retrieval_service
 from ..deps import get_current_active_user
 from ..schemas import (
     ChatRequest,
@@ -130,7 +137,8 @@ async def _get_or_create_conversation(
     db: AsyncSession,
     user_id: int,
     request: ChatRequest,
-) -> Conversation:
+) -> tuple[Conversation, list[Message]]:
+    """Return the conversation and its existing messages (empty for a new one)."""
     if request.conversation_id:
         result = await db.execute(
             select(Conversation).where(
@@ -141,7 +149,9 @@ async def _get_or_create_conversation(
         conversation = result.scalar_one_or_none()
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
-        return conversation
+        # Keep the latest source selection so reopening the thread restores it.
+        conversation.document_ids = request.document_ids
+        return conversation, list(conversation.messages)
 
     title = request.message[:80].strip() or "New conversation"
     conversation = Conversation(
@@ -152,61 +162,37 @@ async def _get_or_create_conversation(
     )
     db.add(conversation)
     await db.flush()
-    return conversation
+    return conversation, []
 
 
-async def _create_chat_response(
+async def _start_turn(
     request: ChatRequest,
     current_user: User,
     db: AsyncSession,
-    stream: bool = False,
-) -> tuple[Conversation, Message, list[dict], str]:
-    conversation = await _get_or_create_conversation(db, current_user.id, request)
-
-    user_message = Message(
-        conversation_id=conversation.id,
-        role="user",
-        content=request.message,
-        citations=[],
+) -> tuple[Conversation, TutorState]:
+    """Save the user's message and gather what the model needs for its reply."""
+    conversation, previous_messages = await _get_or_create_conversation(
+        db, current_user.id, request
     )
-    db.add(user_message)
+    db.add(
+        Message(
+            conversation_id=conversation.id,
+            role="user",
+            content=request.message,
+            citations=[],
+        )
+    )
+    conversation.message_count += 1
     await db.flush()
 
-    if stream:
-        citations = await retrieval_service.retrieve(
-            db=db,
-            user_id=current_user.id,
-            query=request.message,
-            document_ids=request.document_ids,
-        )
-        prompt = build_prompt(request.message, citations)
-        conversation.message_count += 1
-        await db.commit()
-        await db.refresh(conversation)
-        return conversation, user_message, citations, prompt
-
-    graph_state = await tutor_graph.ainvoke(
-        {
-            "db": db,
-            "user": current_user,
-            "message": request.message,
-            "document_ids": request.document_ids,
-        }
-    )
-    citations = graph_state.get("citations", [])
-    answer = graph_state.get("answer", "")
-    assistant_message = Message(
-        conversation_id=conversation.id,
-        role="assistant",
-        content=answer,
-        citations=citations,
-    )
-    db.add(assistant_message)
-    conversation.message_count += 2
-    await db.commit()
-    await db.refresh(assistant_message)
-    await db.refresh(conversation)
-    return conversation, assistant_message, citations, answer
+    state: TutorState = {
+        "db": db,
+        "user": current_user,
+        "message": request.message,
+        "document_ids": request.document_ids,
+        "history": history_from_messages(previous_messages),
+    }
+    return conversation, state
 
 
 @router.post("/", response_model=ChatResponse)
@@ -215,12 +201,24 @@ async def chat(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> ChatResponse:
-    """Send a message and get a document-grounded tutor response."""
-    conversation, assistant_message, citations, answer = await _create_chat_response(
-        request=request,
-        current_user=current_user,
-        db=db,
+    """Send a message and get the complete tutor reply."""
+    conversation, state = await _start_turn(request, current_user, db)
+    graph_state = await tutor_graph.ainvoke(state)
+    citations = graph_state.get("citations", [])
+    answer = graph_state.get("answer", "")
+
+    assistant_message = Message(
+        conversation_id=conversation.id,
+        role="assistant",
+        content=answer,
+        citations=citations,
+        metadata_={"error": graph_state["error"]} if graph_state.get("error") else {},
     )
+    db.add(assistant_message)
+    conversation.message_count += 1
+    await db.commit()
+    await db.refresh(assistant_message)
+
     return ChatResponse(
         message_id=assistant_message.id,
         conversation_id=conversation.id,
@@ -236,51 +234,107 @@ async def chat(
     )
 
 
+def _sse(payload: dict, event: str | None = None) -> str:
+    prefix = f"event: {event}\n" if event else ""
+    return f"{prefix}data: {json.dumps(payload)}\n\n"
+
+
+async def _save_assistant_message(
+    conversation_id: int,
+    user_id: int,
+    content: str,
+    citations: list[dict],
+    metadata: dict,
+) -> int | None:
+    """Persist a streamed reply in its own session (the request session is closed)."""
+    async with async_session_maker() as stream_db:
+        result = await stream_db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+        )
+        conversation = result.scalar_one_or_none()
+        if not conversation:
+            return None
+        message = Message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=content,
+            citations=citations,
+            metadata_=metadata,
+        )
+        stream_db.add(message)
+        conversation.message_count += 1
+        await stream_db.commit()
+        return message.id
+
+
 @router.post("/stream")
 async def chat_stream(
     request: ChatRequest,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
-    """Send a message and get a streamed document-grounded tutor response."""
-    conversation, _user_message, citations, prompt = await _create_chat_response(
-        request=request,
-        current_user=current_user,
-        db=db,
-        stream=True,
+    """Send a message and stream the tutor reply as server-sent events.
+
+    Events: `data: {"token": ...}` for text, `event: error` if generation fails,
+    `data: {"done": true, "conversation_id", "message_id", "citations"}` at the end.
+    """
+    conversation, state = await _start_turn(request, current_user, db)
+    state = await retrieve_node(state)
+    citations = state.get("citations", [])
+    messages = build_messages(
+        request.message, citations, state.get("history"), current_user.preferences
     )
+    await db.commit()
+
     conversation_id = conversation.id
     user_id = current_user.id
 
     async def generate():
-        answer_parts = []
+        answer_parts: list[str] = []
+        metadata: dict = {}
         try:
-            async for token in llm_service.stream_generate(prompt=prompt, system=SYSTEM_PROMPT):
-                answer_parts.append(token)
-                yield f"data: {json.dumps({'token': token})}\n\n"
-            answer = "".join(answer_parts).strip()
-        except httpx.HTTPError:
-            answer = fallback_answer(request.message, citations)
-            yield f"data: {json.dumps({'token': answer})}\n\n"
-
-        async with async_session_maker() as stream_db:
-            assistant_message = Message(
-                conversation_id=conversation_id,
-                role="assistant",
-                content=answer,
-                citations=citations,
-            )
-            stream_db.add(assistant_message)
-            result = await stream_db.execute(
-                select(Conversation).where(
-                    Conversation.id == conversation_id,
-                    Conversation.user_id == user_id,
+            try:
+                async for text in llm_service.stream_chat(messages):
+                    answer_parts.append(text)
+                    yield _sse({"token": text})
+            except Exception as exc:  # keep whatever was generated, then explain
+                logger.warning(f"Streaming generation failed: {exc!r}")
+                metadata["error"] = str(exc) or exc.__class__.__name__
+                note = (
+                    "\n\n_(The answer was cut off because the local model stopped responding.)_"
+                    if answer_parts
+                    else fallback_answer(request.message, citations)
                 )
-            )
-            stream_conversation = result.scalar_one_or_none()
-            if stream_conversation:
-                stream_conversation.message_count += 1
-            await stream_db.commit()
+                answer_parts.append(note)
+                yield _sse({"token": note})
+                yield _sse({"error": metadata["error"]}, event="error")
+
+            if not "".join(answer_parts).strip():
+                empty = "I didn't manage to produce an answer. Could you rephrase or ask again?"
+                answer_parts.append(empty)
+                yield _sse({"token": empty})
+        finally:
+            # Save even if the client disconnected mid-stream; shield the database
+            # work from the cancellation that disconnect triggers.
+            with anyio.CancelScope(shield=True):
+                message_id = await _save_assistant_message(
+                    conversation_id,
+                    user_id,
+                    "".join(answer_parts).strip() or "_(No answer: the request was interrupted.)_",
+                    citations,
+                    metadata,
+                )
+        yield _sse(
+            {
+                "done": True,
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "citations": citations,
+            }
+        )
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(

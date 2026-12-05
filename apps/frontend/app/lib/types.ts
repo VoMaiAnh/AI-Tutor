@@ -112,7 +112,8 @@ export type ConversationDetail = ConversationSummary & {
   messages: ConversationMessage[];
 };
 
-export type QuizMode = "qa" | "multiple_choice";
+// Matches the backend QuestionType enum.
+export type QuizMode = "open_ended" | "multiple_choice";
 
 export type QuizQuestion = {
   id?: string;

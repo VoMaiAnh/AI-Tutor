@@ -4,8 +4,6 @@ import { ChangeEvent, FormEvent, Suspense, useEffect, useMemo, useRef, useState 
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   BookOpen,
-  ChevronDown,
-  Link as LinkIcon,
   Loader2,
   PanelRightOpen,
   Plus,
@@ -15,8 +13,10 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { Markdown } from "../../components/Markdown";
 import { getConversation, listDocuments, sendChatMessage, uploadDocument } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
+import { usePollWhileProcessing } from "../../lib/hooks";
 import type { ChatMessage, Citation, DocumentSource } from "../../lib/types";
 
 const starterMessages: ChatMessage[] = [
@@ -24,7 +24,7 @@ const starterMessages: ChatMessage[] = [
     id: "welcome",
     role: "assistant",
     content:
-      "Hi, I am your AI Tutor. Upload sources, select a document, then ask for explanations, summaries, quiz prep, or citation-backed reasoning.",
+      "Hi, I'm your language tutor. Ask me about vocabulary or grammar, or write in the language you're learning and I'll correct it. To work from your own material, select documents under **Sources**.",
     createdAt: new Date().toISOString(),
     citations: [],
   },
@@ -151,6 +151,8 @@ function ChatPageContent() {
     }
   }
 
+  usePollWhileProcessing(documents, refreshDocuments);
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!auth.token || !input.trim() || isSending) {
@@ -219,7 +221,7 @@ function ChatPageContent() {
       if (uploaded.id) {
         setSelectedDocumentIds((current) => Array.from(new Set([...current, uploaded.id])));
       }
-      setStatus(`${file.name} uploaded. It may still be processing for retrieval.`);
+      setStatus(`${file.name} uploaded and selected. It can be used once its status is "completed".`);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Upload failed.");
     }
@@ -231,17 +233,12 @@ function ChatPageContent() {
     );
   }
 
-  function addUrlSource() {
-    setSourceMenuOpen(false);
-    setStatus("URL ingestion is planned for POST /documents/url and is not connected yet.");
-  }
-
   return (
     <section className="chat-workspace">
       <div className="chat-header">
         <div>
           <p className="eyebrow">AI Tutor Chat</p>
-          <h1>Ask from your sources.</h1>
+          <h1>Practise with your tutor.</h1>
         </div>
         <button className="button button-soft" onClick={() => setDrawerOpen((value) => !value)}>
           <PanelRightOpen size={17} />
@@ -261,7 +258,7 @@ function ChatPageContent() {
                 </button>
               ))
             ) : (
-              <span>No document selected. The tutor will answer without a narrowed source.</span>
+              <span>No document selected. The tutor answers from its own knowledge.</span>
             )}
           </div>
 
@@ -272,7 +269,11 @@ function ChatPageContent() {
                   {message.role === "assistant" ? <Sparkles size={17} /> : "You"}
                 </div>
                 <div className="message-bubble">
-                  <p>{message.content}</p>
+                  {message.role === "assistant" ? (
+                    <Markdown>{message.content}</Markdown>
+                  ) : (
+                    <p>{message.content}</p>
+                  )}
                   {message.citations?.length ? (
                     <div className="citation-chip-row" aria-label="Answer citations">
                       {message.citations.slice(0, 4).map((citation, index) => (
@@ -301,7 +302,7 @@ function ChatPageContent() {
                 </div>
                 <div className="message-bubble typing">
                   <Loader2 className="spin" size={17} />
-                  Reading selected sources...
+                  {selectedDocumentIds.length > 0 ? "Reading selected sources..." : "Thinking..."}
                 </div>
               </article>
             ) : null}
@@ -325,9 +326,6 @@ function ChatPageContent() {
                   <button type="button" onClick={() => fileInputRef.current?.click()}>
                     <Upload size={17} /> Upload document
                   </button>
-                  <button type="button" onClick={addUrlSource}>
-                    <LinkIcon size={17} /> Add web URL
-                  </button>
                   <button type="button" onClick={refreshDocuments}>
                     <RefreshCw size={17} /> Refresh sources
                   </button>
@@ -337,11 +335,8 @@ function ChatPageContent() {
             <input
               value={input}
               onChange={(event) => setInput(event.target.value)}
-              placeholder="Ask AI Tutor about your sources..."
+              placeholder="Ask about a word, a grammar point, or write a sentence to check..."
             />
-            <button type="button" className="mode-selector">
-              Tutor <ChevronDown size={16} />
-            </button>
             <button className="send-button" disabled={isSending || !input.trim()} aria-label="Send">
               {isSending ? <Loader2 className="spin" size={18} /> : <Send size={18} />}
             </button>

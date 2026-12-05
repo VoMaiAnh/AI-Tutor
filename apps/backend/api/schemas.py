@@ -262,6 +262,7 @@ class QuizRequest(BaseModel):
     topic: str = Field(..., min_length=1, max_length=500)
     question_count: int = Field(5, ge=1, le=20)
     bloom_level: Optional[BloomLevel] = None
+    question_type: Optional[QuestionType] = None  # None: mix of types
     document_ids: List[int] = Field(default_factory=list)
 
 
